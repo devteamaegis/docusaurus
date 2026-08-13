@@ -33,38 +33,17 @@ export type ServeCLIOptions = HostPortOptions &
     open?: boolean;
   };
 
-export async function serve(
-  siteDirParam: string = '.',
-  cliOptions: Partial<ServeCLIOptions> = {},
-): Promise<void> {
-  const siteDir = await fs.realpath(siteDirParam);
-
-  const buildDir = cliOptions.dir ?? DEFAULT_BUILD_DIR_NAME;
-  const outDir = path.resolve(siteDir, buildDir);
-
-  if (cliOptions.build) {
-    await build(siteDir, {
-      config: cliOptions.config,
-      outDir,
-    });
-  }
-
-  const {host, port} = await getHostPort(cliOptions);
-
-  if (port === null) {
-    process.exit();
-  }
-
-  const {
-    siteConfig: {baseUrl, trailingSlash},
-  } = await loadSiteConfig({
-    siteDir,
-    customConfigFilePath: cliOptions.config,
-  });
-
-  const servingUrl = `http://${host}:${port}`;
-
-  const server = http.createServer((req, res) => {
+// Exported for testing.
+export function createServeRequestHandler({
+  baseUrl,
+  trailingSlash,
+  outDir,
+}: {
+  baseUrl: string;
+  trailingSlash: boolean | undefined;
+  outDir: string;
+}): http.RequestListener {
+  return (req, res) => {
     // Automatically redirect requests to /baseUrl/
     if (!req.url?.startsWith(baseUrl)) {
       redirect(res, baseUrl);
@@ -98,13 +77,65 @@ export async function serve(
     // See also https://github.com/facebook/docusaurus/pull/10090
     req.url = req.url.replace(baseUrl, '/');
 
+    // serveHandler is async: a rejection (e.g. serve-handler failing to build a
+    // response header for a file with a non-ASCII name) must not bubble up as
+    // an unhandled rejection and crash the whole serve process.
+    // See https://github.com/facebook/docusaurus/issues/10665
     serveHandler(req, res, {
       cleanUrls: true,
       public: outDir,
       trailingSlash,
       directoryListing: false,
+    }).catch((error: unknown) => {
+      logger.error`Docusaurus was unable to serve path=${req.url ?? ''}: ${
+        error instanceof Error ? error.message : String(error)
+      }`;
+      if (res.headersSent || res.writableEnded) {
+        // The response is already (partially) committed, so we can't send a
+        // clean error: drop the connection instead of crashing the server.
+        res.destroy();
+      } else {
+        res.writeHead(500);
+        res.end();
+      }
     });
+  };
+}
+
+export async function serve(
+  siteDirParam: string = '.',
+  cliOptions: Partial<ServeCLIOptions> = {},
+): Promise<void> {
+  const siteDir = await fs.realpath(siteDirParam);
+
+  const buildDir = cliOptions.dir ?? DEFAULT_BUILD_DIR_NAME;
+  const outDir = path.resolve(siteDir, buildDir);
+
+  if (cliOptions.build) {
+    await build(siteDir, {
+      config: cliOptions.config,
+      outDir,
+    });
+  }
+
+  const {host, port} = await getHostPort(cliOptions);
+
+  if (port === null) {
+    process.exit();
+  }
+
+  const {
+    siteConfig: {baseUrl, trailingSlash},
+  } = await loadSiteConfig({
+    siteDir,
+    customConfigFilePath: cliOptions.config,
   });
+
+  const servingUrl = `http://${host}:${port}`;
+
+  const server = http.createServer(
+    createServeRequestHandler({baseUrl, trailingSlash, outDir}),
+  );
 
   const url = servingUrl + baseUrl;
   logger.success`Serving path=${buildDir} directory at: url=${url}`;
